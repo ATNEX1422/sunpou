@@ -11,7 +11,7 @@ declare const fabric: any;
 // ─── モジュールレベル定数（再renderごとの再生成を防ぐ） ───────────────────────
 
 type AxisKey = 'W' | 'D' | 'H';
-type DimMode = 'W' | 'W_D' | 'W_H' | 'W_D_H' | 'TEXT_ONLY' | 'ARROW_ONLY';
+type DimMode = 'W' | 'W_D' | 'W_H' | 'W_D_H' | 'NUM' | 'TEXT_ONLY' | 'ARROW_ONLY';
 
 const DEFAULT_AXIS_COLORS: Record<AxisKey, string> = { W: '#ef4444', D: '#3b82f6', H: '#22c55e' };
 
@@ -34,7 +34,7 @@ const SERIALIZE_PROPERTIES = [
 
 // グループの伸縮ハンドルとスケールロックを dimMode に応じて設定する共通ヘルパー
 const applyGroupControls = (group: any, dimMode: string) => {
-  const isWOnly = dimMode === 'W' || dimMode === 'W_H';
+  const isWOnly = dimMode === 'W' || dimMode === 'W_H' || dimMode === 'NUM';
   group.setControlsVisibility({
     mt: !isWOnly, mb: !isWOnly, ml: true, mr: true,
     bl: false, br: false, tl: false, tr: false, mtr: true,
@@ -174,9 +174,9 @@ export default function App() {
     let rotatedX = target.left!;
     let rotatedY = target.top!;
 
-    if (mode === 'W' || mode === 'W_H') {
+    if (mode === 'W' || mode === 'W_H' || mode === 'NUM') {
       const base = target.height / 2;
-      const [aOff, bOff, aMin, bMin] = mode === 'W' ? [20, 12, 28, 18] : [28, 18, 34, 24];
+      const [aOff, bOff, aMin, bMin] = mode === 'W_H' ? [28, 18, 34, 24] : [20, 12, 28, 18];
       const a = Math.max(base + aOff, aMin);
       const b = Math.max(base + bOff, bMin);
       rotatedX = target.left! + a * Math.sin(angleRad);
@@ -447,9 +447,9 @@ export default function App() {
 
   // ── 寸法グループ生成 ──────────────────────────────────────────────────────
 
-  const createDimensionAtPosition = (fCanvas: any, x: number, y: number, mode: 'W' | 'W_D' | 'W_H' | 'W_D_H') => {
+  const createDimensionAtPosition = (fCanvas: any, x: number, y: number, mode: 'W' | 'W_D' | 'W_H' | 'W_D_H' | 'NUM') => {
     const F = (window as any).fabric;
-    const len = (mode === 'W' || mode === 'W_D' || mode === 'W_D_H') ? 80 : 150;
+    const len = mode === 'W_H' ? 150 : 80;
     const sz = 8;
     const axisColors = { ...DEFAULT_AXIS_COLORS };
     const wc = axisColors.W;
@@ -500,15 +500,20 @@ export default function App() {
     const textElements: any[] = [];
     const numMap: any = {};
 
-    const addAxis = (axis: AxisKey, offset: number) => {
-      const lbl = makeText(`${axis}: `, axis, false, offset ? { _isNewLine: true, _customTopOffset: offset } : {});
-      const num = makeText('00', axis, true,  offset ? { _customTopOffset: offset } : {});
-      if (offset) { lbl._isNewLine = true; lbl._customTopOffset = offset; num._customTopOffset = offset; }
-      textElements.push(lbl, num);
+    const addAxis = (axis: AxisKey, offset: number, withLabel: boolean = true) => {
+      const num = makeText('00', axis, true, offset ? { _customTopOffset: offset } : {});
+      if (withLabel) {
+        const lbl = makeText(`${axis}: `, axis, false, offset ? { _isNewLine: true, _customTopOffset: offset } : {});
+        if (offset) { lbl._isNewLine = true; lbl._customTopOffset = offset; }
+        textElements.push(lbl);
+      }
+      if (offset) num._customTopOffset = offset;
+      textElements.push(num);
       numMap[`num${axis}`] = num;
     };
 
-    addAxis('W', 0);
+    // NUM モードは「W:」ラベルなしで寸法数値のみ
+    addAxis('W', 0, mode !== 'NUM');
     if (mode === 'W_D' || mode === 'W_D_H') addAxis('D', 18);
     if (mode === 'W_H' || mode === 'W_D_H') addAxis('H', mode === 'W_D_H' ? 36 : 18);
 
@@ -1019,7 +1024,7 @@ export default function App() {
   const hasHAxis = colorPanel.dimMode === 'W_H' || colorPanel.dimMode === 'W_D_H';
 
   const modeLabel: Record<string, string> = {
-    W: '↔ W', W_D: '✛ W×D', W_H: '↔ W×H', W_D_H: '✛ W×D×H', TEXT_ONLY: 'テキスト', ARROW_ONLY: '➔',
+    W: '↔ W', W_D: '✛ W×D', W_H: '↔ W×H', W_D_H: '✛ W×D×H', NUM: '↔ 数値', TEXT_ONLY: 'テキスト', ARROW_ONLY: '➔',
   };
 
   const modeBtnCls = (m: DimMode) =>
@@ -1056,7 +1061,7 @@ export default function App() {
 
           {/* 配置モード */}
           <div className="flex bg-gray-100 p-0.5 rounded-lg border border-gray-200 text-sm font-medium">
-            {(['W','W_D','W_H','W_D_H','TEXT_ONLY','ARROW_ONLY'] as DimMode[]).map(m => (
+            {(['W','W_D','W_H','W_D_H','NUM','TEXT_ONLY','ARROW_ONLY'] as DimMode[]).map(m => (
               <button key={m} onClick={() => handleDimModeChange(m)} className={modeBtnCls(m)}>
                 {modeLabel[m]}
               </button>
