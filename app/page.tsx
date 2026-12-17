@@ -26,7 +26,7 @@ const TEXT_BASE_STYLE = {
 const SERIALIZE_PROPERTIES = [
   '_dimMode', '_dimensionParts', '_parentGroup', '_isNewLine', '_customTopOffset',
   '_isTextBoxContainer', '_targetGroupId', '_isPropertyTitle',
-  '_colorCoded', '_axisColors', '_axisLabel', '_arrowFlipped',
+  '_colorCoded', '_axisColors', '_axisLabel', '_arrowFlipped', '_groupId',
   'selectable', 'evented',
   'lockMovementX', 'lockMovementY', 'lockScalingX', 'lockScalingY', 'lockRotation', 'lockUniScaling',
   'hasControls', 'hasBorders', 'objectCaching', 'noScaleCache', 'id',
@@ -95,10 +95,16 @@ export default function App() {
   const [isPlacing, setIsPlacing] = useState(false);
   const [dimMode, setDimMode] = useState<DimMode>('W');
   const [isSelectedHasHighlight, setIsSelectedHasHighlight] = useState(false);
+  // 整列ガイド（他の線と位置を揃えるスナップ）
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const snapRef = useRef(true);
+  const guidesRef = useRef<{ xs: number[]; ys: number[] }>({ xs: [], ys: [] });
   const [colorPanel, setColorPanel] = useState<ColorPanelState>(COLOR_PANEL_RESET);
   const [fabricLoaded, setFabricLoaded] = useState(false);
 
   const copiedJsonRef = useRef<string | null>(null);
+  // 直近に配置した形式（ダブルクリック配置で再利用）
+  const lastPlacedModeRef = useRef<DimMode>('W');
   const undoStack = useRef<string[]>([]);
   const redoStack = useRef<string[]>([]);
   const isRespondingToHistory = useRef(false);
@@ -141,21 +147,34 @@ export default function App() {
           if (keys[i]) parts[keys[i]] = child;
         });
 
-        const linkedTexts = texts.filter((t: any) =>
-          t._parentGroup &&
-          Math.abs(t._parentGroup.left - group.left) < 50 &&
-          Math.abs(t._parentGroup.top  - group.top)  < 50
-        );
+        // 所属グループIDで紐付け（並びはキャンバス上の生成順＝ラベル,数値,ラベル,数値…を維持）
+        const linkedTexts = texts.filter((t: any) => t._groupId && t._groupId === group.id);
         linkedTexts.forEach((t: any) => { t._parentGroup = group; });
+        parts.textElements = linkedTexts;
 
-        parts.textElements = linkedTexts.sort((a: any, b: any) =>
-          ((a._customTopOffset || 0) - (b._customTopOffset || 0)) || (a.left - b.left)
-        );
+        // 履歴保存時の編集中状態（evented=false 等）を引きずらないよう正規化
+        const isLabel = (t: any) => /^[WDH]: $/.test(t.text);
+        linkedTexts.forEach((t: any) => {
+          if (isLabel(t)) {
+            t.set({ selectable: false, evented: false, hasControls: false, hasBorders: false });
+          } else {
+            t.set({ selectable: true, evented: true, hasControls: false, hasBorders: true,
+                    lockMovementX: true, lockMovementY: true, lockRotation: true, borderColor: '#3b82f6' });
+          }
+        });
+        group.selectable = true;
 
         group._dimensionParts = parts;
         applyAxisColors(group, parts);
         applyGroupControls(group, group._dimMode || 'W');
         updateCombinedTextPosition(group, parts);
+
+        // JSON復元でイベントが失われるため数値テキストの入力処理を再設定
+        const nums = linkedTexts.filter((t: any) => !isLabel(t));
+        nums.forEach((num: any, i: number) => {
+          num.off('changed'); num.off('editing:entered'); num.off('editing:exited');
+          setupNumTextEvents(num, nums[i + 1] ?? null, group, parts, fCanvas);
+        });
       });
 
       fCanvas.requestRenderAll();
@@ -198,7 +217,8 @@ export default function App() {
       curWidth += (t.width || 0) + 2;
     });
     maxLineWidth = Math.max(maxLineWidth, curWidth);
-    const lineHeight = 18;
+    const fs0 = parts.textElements[0]?.fontSize || 12;
+    const lineHeight = Math.max(18, Math.round(fs0 * 1.5));
     const totalH = totalLines * lineHeight;
 
     // テキスト要素を行ごとに配置
@@ -259,6 +279,11 @@ export default function App() {
   const resolveGroup = (obj: any) => obj?._parentGroup || obj;
 
   // ── ハイライト（座布団 Rect）─────────────────────────────────────────────
+
+  const toggleSnap = () => {
+    snapRef.current = !snapRef.current;
+    setSnapEnabled(snapRef.current);
+  };
 
   const toggleSelectedObjectsHighlight = () => {
     if (!canvas) return;
@@ -427,6 +452,56 @@ export default function App() {
     canvas.requestRenderAll();
   };
 
+  // ── 元に戻す／やり直し／削除／文字サイズ（キー操作とボタンで共用） ──────────
+
+  const undoAction = (fc: any) => {
+    const stack = undoStack.current;
+    const cur = JSON.stringify(fc.toObject(SERIALIZE_PROPERTIES));
+    // 先頭が現在状態と同一なら取り除いて、ひとつ前へ戻す（1回目の「戻る」が無反応になるのを防ぐ）
+    if (stack.at(-1) === cur) { if (stack.length < 2) return; stack.pop(); }
+    else if (!stack.length) return;
+    redoStack.current.push(cur);
+    loadHistoryState(fc, stack.pop()!);
+  };
+
+  const redoAction = (fc: any) => {
+    if (!redoStack.current.length) return;
+    undoStack.current.push(JSON.stringify(fc.toObject(SERIALIZE_PROPERTIES)));
+    loadHistoryState(fc, redoStack.current.pop()!);
+  };
+
+  const deleteSelected = (fc: any) => {
+    const actives = fc.getActiveObjects();
+    if (!actives.length) return;
+    saveHistory(fc);
+    actives.forEach((obj: any) => {
+      const g = obj._dimensionParts ? obj : obj._parentGroup;
+      if (g?._dimensionParts?.textElements) g._dimensionParts.textElements.forEach((t: any) => fc.remove(t));
+      if (obj._parentGroup) fc.remove(obj._parentGroup);
+      fc.remove(obj);
+    });
+    fc.discardActiveObject(); saveHistory(fc); fc.requestRenderAll();
+  };
+
+  const changeFontSize = (delta: number) => {
+    if (!canvas) return;
+    const active = canvas.getActiveObject() as any;
+    const g = resolveGroup(active);
+    if (!g) return;
+    const clamp = (v: number) => Math.min(32, Math.max(8, v));
+    if (g.type === 'group' && g._dimensionParts?.textElements?.length) {
+      saveHistory(canvas);
+      const next = clamp((g._dimensionParts.textElements[0].fontSize || 12) + delta);
+      g._dimensionParts.textElements.forEach((t: any) => t.set('fontSize', next));
+      updateCombinedTextPosition(g, g._dimensionParts);
+    } else if (g.type === 'i-text' && !g._isPropertyTitle) {
+      saveHistory(canvas);
+      g.set('fontSize', clamp((g.fontSize || 12) + delta));
+    } else return;
+    saveHistory(canvas);
+    canvas.requestRenderAll();
+  };
+
   // ── 回転 ──────────────────────────────────────────────────────────────────
 
   const rotateSelected = (step: number) => {
@@ -494,6 +569,7 @@ export default function App() {
       const t = new F.IText(content, style);
       t._axisLabel    = axis;
       t._parentGroup  = group;
+      t._groupId      = group.id;
       return t;
     };
 
@@ -769,9 +845,60 @@ export default function App() {
     fc.on('selection:updated', onSelect);
     fc.on('selection:cleared', () => { setIsSelectedHasHighlight(false); setColorPanel(COLOR_PANEL_RESET); });
 
-    fc.on('object:moving', ({ target }: any) => {
+    fc.on('object:moving', ({ target, e }: any) => {
+      guidesRef.current = { xs: [], ys: [] };
+      // 整列ガイド：他の寸法線・テキストの 左/中央/右・上/中央/下 に近づくと吸着（Altキー押下中は無効）
+      const isSnapTarget = target && !target._isPropertyTitle &&
+        (target.type === 'group' || (target.type === 'i-text' && !target._parentGroup));
+      if (isSnapTarget && snapRef.current && !(e as MouseEvent)?.altKey) {
+        const TH = 6;
+        const edges = (r: any) => ({
+          xs: [r.left, r.left + r.width / 2, r.left + r.width],
+          ys: [r.top,  r.top  + r.height / 2, r.top + r.height],
+        });
+        const others = fc.getObjects().filter((o: any) =>
+          o !== target && o.visible !== false && !o._isTextBoxContainer && !o._isPropertyTitle &&
+          (o.type === 'group' || (o.type === 'i-text' && !o._parentGroup)));
+        const tr = target.getBoundingRect();
+        const te = edges(tr);
+        let bestDx: number | null = null, bestDy: number | null = null;
+        let gx = 0, gy = 0;
+        others.forEach((o: any) => {
+          const oe = edges(o.getBoundingRect());
+          te.xs.forEach((tx: number) => oe.xs.forEach((ox: number) => {
+            const d = ox - tx;
+            if (Math.abs(d) <= TH && (bestDx === null || Math.abs(d) < Math.abs(bestDx))) { bestDx = d; gx = ox; }
+          }));
+          te.ys.forEach((ty: number) => oe.ys.forEach((oy: number) => {
+            const d = oy - ty;
+            if (Math.abs(d) <= TH && (bestDy === null || Math.abs(d) < Math.abs(bestDy))) { bestDy = d; gy = oy; }
+          }));
+        });
+        if (bestDx !== null) { target.set('left', target.left + bestDx); guidesRef.current.xs.push(gx); }
+        if (bestDy !== null) { target.set('top',  target.top  + bestDy); guidesRef.current.ys.push(gy); }
+        target.setCoords();
+      }
       if (target?.type === 'group') updateCombinedTextPosition(target, target._dimensionParts);
       fc.requestRenderAll();
+    });
+
+    // ガイド線の描画（移動中のみ）
+    fc.on('after:render', ({ ctx }: any) => {
+      const { xs, ys } = guidesRef.current;
+      if (!ctx || (!xs.length && !ys.length)) return;
+      ctx.save();
+      ctx.strokeStyle = '#d946ef';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      xs.forEach((x: number) => { ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, fc.getHeight()); ctx.stroke(); });
+      ys.forEach((y: number) => { ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(fc.getWidth(), y + 0.5); ctx.stroke(); });
+      ctx.restore();
+    });
+    fc.on('mouse:up', () => {
+      if (guidesRef.current.xs.length || guidesRef.current.ys.length) {
+        guidesRef.current = { xs: [], ys: [] };
+        fc.requestRenderAll();
+      }
     });
 
     fc.on('object:scaling', ({ target }: any) => {
@@ -809,10 +936,21 @@ export default function App() {
       fc.requestRenderAll();
     });
 
-    fc.on('mouse:dblclick', ({ target }: any) => {
+    fc.on('mouse:dblclick', ({ target, e }: any) => {
       if (target?.type === 'i-text' && target._parentGroup) {
         fc.setActiveObject(target); target.enterEditing(); target.selectAll(); fc.requestRenderAll();
+        return;
       }
+      // 何もない場所のダブルクリック → 前回配置した形式をその位置に配置
+      if (target || (fc as any)._isPlacingMode) return;
+      const ptr = fc.getScenePoint(e);
+      if (!ptr) return;
+      saveHistory(fc);
+      const mode = lastPlacedModeRef.current;
+      if (mode === 'TEXT_ONLY') createTextBoxOnly(fc, ptr.x, ptr.y);
+      else if (mode === 'ARROW_ONLY') createSingleArrow(fc, ptr.x, ptr.y);
+      else createDimensionAtPosition(fc, ptr.x, ptr.y, mode as any);
+      setTimeout(() => saveHistory(fc), 10);
     });
 
     fc.on('object:removed', ({ target }: any) => {
@@ -828,6 +966,7 @@ export default function App() {
 
       saveHistory(fc);
       const mode = (fc as any)._currentDimMode as DimMode || 'W';
+      lastPlacedModeRef.current = mode;
       if (mode === 'TEXT_ONLY') createTextBoxOnly(fc, ptr.x, ptr.y);
       else if (mode === 'ARROW_ONLY') createSingleArrow(fc, ptr.x, ptr.y);
       else createDimensionAtPosition(fc, ptr.x, ptr.y, mode as any);
@@ -860,22 +999,21 @@ export default function App() {
 
         const isCtrl = e.ctrlKey || e.metaKey;
 
-        // Undo
-        if (isCtrl && key === 'z') {
-          e.preventDefault();
-          if (!undoStack.current.length) return;
-          redoStack.current.push(JSON.stringify(fc.toObject(SERIALIZE_PROPERTIES)));
-          loadHistoryState(fc, undoStack.current.pop()!);
+        // Esc：配置モード解除＋選択解除
+        if (key === 'escape') {
+          if ((fc as any)._isPlacingMode) {
+            (fc as any)._isPlacingMode = false; (fc as any)._currentDimMode = null;
+            setIsPlacing(false); fc.defaultCursor = 'default';
+            fc.getObjects().forEach((o: any) => {
+              if (!o._parentGroup && !o._isTextBoxContainer) { o.selectable = true; o.evented = true; }
+            });
+          }
+          fc.discardActiveObject(); fc.requestRenderAll();
           return;
         }
-        // Redo
-        if (isCtrl && key === 'y') {
-          e.preventDefault();
-          if (!redoStack.current.length) return;
-          undoStack.current.push(JSON.stringify(fc.toObject(SERIALIZE_PROPERTIES)));
-          loadHistoryState(fc, redoStack.current.pop()!);
-          return;
-        }
+        // Undo（Ctrl+Z）／Redo（Ctrl+Y、Ctrl+Shift+Z）
+        if (isCtrl && key === 'z' && !e.shiftKey) { e.preventDefault(); undoAction(fc); return; }
+        if (isCtrl && (key === 'y' || (key === 'z' && e.shiftKey))) { e.preventDefault(); redoAction(fc); return; }
         // Copy
         if (isCtrl && key === 'c') {
           if (!active) return;
@@ -947,6 +1085,7 @@ export default function App() {
               });
               if (!isNum) ct.setControlsVisibility({ mt:false,mb:false,ml:false,mr:false,bl:false,br:false,tl:false,tr:false,mtr:false });
               ct._parentGroup     = clonedGroup;
+              ct._groupId         = clonedGroup.id;
               ct._isNewLine       = td._isNewLine;
               ct._customTopOffset = td._customTopOffset;
               ct._axisLabel       = td._axisLabel;
@@ -983,16 +1122,7 @@ export default function App() {
         // Delete / Backspace
         if (e.key === 'Delete' || e.key === 'Backspace') {
           e.preventDefault();
-          const actives = fc.getActiveObjects();
-          if (!actives.length) return;
-          saveHistory(fc);
-          actives.forEach((obj: any) => {
-            const g = obj._dimensionParts ? obj : obj._parentGroup;
-            if (g?._dimensionParts?.textElements) g._dimensionParts.textElements.forEach((t: any) => fc.remove(t));
-            if (obj._parentGroup) fc.remove(obj._parentGroup);
-            fc.remove(obj);
-          });
-          fc.discardActiveObject(); saveHistory(fc); fc.requestRenderAll();
+          deleteSelected(fc);
           return;
         }
 
@@ -1073,6 +1203,31 @@ export default function App() {
             <button onClick={() => rotateSelected(-90)} className="p-1.5 hover:bg-white rounded-md transition shadow-sm" title="左90度回転">↺</button>
             <button onClick={() => rotateSelected( 90)} className="p-1.5 hover:bg-white rounded-md transition shadow-sm" title="右90度回転">↻</button>
           </div>
+
+          {/* 文字サイズ（選択中の寸法線・テキスト） */}
+          <div className="flex items-center gap-0.5 bg-gray-100 p-0.5 rounded-lg">
+            <span className="text-xs text-gray-500 pl-1.5 pr-0.5">文字</span>
+            <button onClick={() => changeFontSize(-1)} className="px-2 py-1 text-sm hover:bg-white rounded-md transition shadow-sm" title="文字を小さく">A−</button>
+            <button onClick={() => changeFontSize(1)} className="px-2 py-1 text-sm hover:bg-white rounded-md transition shadow-sm" title="文字を大きく">A＋</button>
+          </div>
+
+          {/* 削除 */}
+          <button onClick={() => canvas && deleteSelected(canvas)}
+            className="px-3 py-1.5 rounded-lg transition font-medium shadow-sm text-sm border bg-white text-red-600 border-red-200 hover:bg-red-50"
+            title="選択中を削除（Delete）">
+            削除
+          </button>
+
+          {/* スナップ ON/OFF */}
+          <button onClick={toggleSnap}
+            className={`px-3 py-1.5 rounded-lg transition font-medium shadow-sm text-sm border ${
+              snapEnabled ? 'bg-fuchsia-600 text-white border-fuchsia-700 hover:bg-fuchsia-700'
+                          : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+            }`}
+            title="移動中に他の線の位置へ吸着し、ガイド線を表示します（Altキー押下中は一時的に無効）"
+          >
+            スナップ{snapEnabled ? 'ON' : 'OFF'}
+          </button>
 
           {/* ハイライト */}
           <button onClick={toggleSelectedObjectsHighlight}
